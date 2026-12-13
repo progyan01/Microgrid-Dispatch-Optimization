@@ -76,3 +76,4 @@ results/
 # Logs
 *.log
 logs/
+*.zip
