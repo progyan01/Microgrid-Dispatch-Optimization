@@ -35,7 +35,7 @@ def _is_on_peak(dt: pd.Timestamp) -> bool:
 
 def build_price(index: pd.DatetimeIndex) -> pd.DataFrame:
     """
-    Map a UTC/EST hourly index to FPL GSDT-1 prices.
+    Map a fixed EST hourly index to FPL GSDT-1 prices.
 
     The tariff is defined in America/New_York local clock time (with DST),
     so we convert each timestamp before checking the on-peak windows.
@@ -85,23 +85,28 @@ def load_solar(load_index: pd.DatetimeIndex) -> pd.Series:
     """
     Read NSRDB weather and compute hourly PV output via the Faiman cell-temperature model.
 
-    The NSRDB CSV has two header rows; data starts on row 3 (0-indexed row 2).
-    Timestamps are period-ending at minute 30
-    We reconstruct period-start timestamps so they align with the load index.
+    The first two rows contain NSRDB metadata. Hourly samples are labelled
+    at the midpoint of each hour in UTC. Convert to fixed EST (UTC-5) and
+    use the start of each hour, matching the ComStock load index.
     """
+    meta = pd.read_csv(SOLAR_FILE, nrows=1)
+    assert meta.loc[0, "Time Zone"] == 0, "Expected NSRDB timestamps in UTC"
+
     weather = pd.read_csv(
         SOLAR_FILE,
         skiprows=2,
         usecols=["Year", "Month", "Day", "Hour", "Minute", "Temperature", "GHI", "Wind Speed"],
     )
 
-    # Build period-start timestamps: subtract 30 min from the period-end label
+    # Only the tariff lookup uses daylight saving time.
     dt_index = pd.to_datetime(
         weather[["Year", "Month", "Day", "Hour", "Minute"]]
         .rename(columns={"Year": "year", "Month": "month", "Day": "day",
-                         "Hour": "hour", "Minute": "minute"})
-    ) - pd.Timedelta(minutes=30)
-    weather.index = dt_index
+                         "Hour": "hour", "Minute": "minute"}),
+        utc=True,
+    )
+    est = pd.DatetimeIndex(dt_index).tz_convert("Etc/GMT+5")
+    weather.index = est.floor("1h").tz_localize(None)
 
     ghi   = weather["GHI"].astype(float)          # W/m²
     t_air = weather["Temperature"].astype(float)  # °C
@@ -115,8 +120,13 @@ def load_solar(load_index: pd.DatetimeIndex) -> pd.Series:
     pv = pv.clip(lower=0.0)
     pv.name = "S"
 
-    # Align to load index (both are period-start EST hourly)
-    pv = pv.reindex(load_index)
+    # The last UTC sample covers 18:00-19:00 EST on Dec 31. Only the
+    # five remaining nighttime hours in Miami can be assigned zero PV.
+    night   = pd.date_range(f"{load_index[0].year}-12-31 19:00", periods=5, freq="1h")
+    missing = load_index.difference(pv.index)
+    if not missing.isin(night).all():
+        raise ValueError("Unexpected gap in NSRDB hourly timestamps")
+    pv = pv.reindex(load_index, fill_value=0.0)
     assert pv.isna().sum() == 0, "PV series has gaps after alignment with load index"
 
     return pv

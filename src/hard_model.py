@@ -22,6 +22,7 @@ Solved with scipy.optimize.milp (HiGHS backend).
 
 import sys
 import pickle
+import warnings
 import numpy as np
 import pandas as pd
 from pathlib import Path
@@ -43,7 +44,7 @@ class HardResult:
     """All outputs from a solved hard-model run."""
     status:       str          # solver status string
     mip_gap:      float        # relative optimality gap reported by HiGHS
-    cost:         float        # optimal total cost ($)
+    cost:         float        # total cost of the returned schedule ($)
     energy_bill:  float        # energy component of cost ($)
     demand_bill:  float        # demand-charge component of cost ($)
     wear_bill:    float        # battery wear component of cost ($)
@@ -57,9 +58,12 @@ class HardResult:
     pk_off:       np.ndarray   # monthly off-peak peak draw (kW), length 12
     pk_on:        np.ndarray   # monthly on-peak peak draw (kW), length 12
     df:           pd.DataFrame # original input table (L, S, c, period, month)
+    c_deg:        float = C_DEG  # wear rate used in this run ($/kWh)
+    status_code:  int = 0        # SciPy: 0 = optimal within tolerance, 1 = limit reached
 
 
-def _build_milp(df: pd.DataFrame):
+def _build_milp(df: pd.DataFrame, c_deg: float = C_DEG,
+                boundary: HardResult | None = None):
     """
     Assemble the MILP in the form expected by scipy.optimize.milp.
 
@@ -101,8 +105,8 @@ def _build_milp(df: pd.DataFrame):
     obj[i_g    : i_g    + T]   = c * DT
     obj[i_pkoff: i_pkoff + 12] = D_OFF
     obj[i_pkon : i_pkon  + 12] = D_ON
-    obj[i_pc   : i_pc   + T]   = C_DEG * DT   # wear on charge kWh
-    obj[i_pd   : i_pd   + T]   = C_DEG * DT   # wear on discharge kWh
+    obj[i_pc   : i_pc   + T]   = c_deg * DT   # wear on charge kWh
+    obj[i_pd   : i_pd   + T]   = c_deg * DT   # wear on discharge kWh
 
     # Variable bounds
     lb = np.zeros(N)
@@ -116,6 +120,18 @@ def _build_milp(df: pd.DataFrame):
     ub[i_uc : i_uc + T]     = 1.0     # binary uc in {0, 1}
     ub[i_ud : i_ud + T]     = 1.0     # binary ud in {0, 1}
 
+    # When improving a single month, keep its energy endpoints and the
+    # two power levels at each join consistent with the annual schedule.
+    e_start = e_end = E_INIT
+    if boundary is not None:
+        start = boundary.df.index.get_loc(df.index[0])
+        stop  = start + T
+        e_start, e_end = boundary.E[start], boundary.E[stop]
+        for t, hour in [(0, start), (T - 1, stop - 1)]:
+            if hour == 0 or hour == len(boundary.df) - 1:
+                continue
+            for offset, power in [(i_g, boundary.g), (i_pc, boundary.pc), (i_pd, boundary.pd)]:
+                lb[offset + t] = ub[offset + t] = max(0.0, power[hour])
     bounds = Bounds(lb=lb, ub=ub)
 
     # Integer variable indices: uc and ud are binary
@@ -153,11 +169,11 @@ def _build_milp(df: pd.DataFrame):
 
     # Cyclic boundary
     A_eq[2 * T,     i_E]     = 1.0
-    b_eq_lo[2 * T]            = E_INIT
-    b_eq_hi[2 * T]            = E_INIT
+    b_eq_lo[2 * T]            = e_start
+    b_eq_hi[2 * T]            = e_start
     A_eq[2 * T + 1, i_E + T] = 1.0
-    b_eq_lo[2 * T + 1]        = E_INIT
-    b_eq_hi[2 * T + 1]        = E_INIT
+    b_eq_lo[2 * T + 1]        = e_end
+    b_eq_hi[2 * T + 1]        = e_end
 
     # --- Inequality constraints ---
     # Collected as (lo <= A x <= hi); use -inf for one-sided.
@@ -282,19 +298,25 @@ def _build_milp(df: pd.DataFrame):
 
 def solve(df: pd.DataFrame | None = None,
           mip_gap: float = 0.005,
-          time_limit_s: float = 600.0) -> HardResult:
+          time_limit_s: float = 600.0,
+          c_deg: float = C_DEG,
+          boundary: HardResult | None = None) -> HardResult:
     """
     Build and solve the hard MILP. If df is None, calls build_dataset() automatically.
 
     mip_gap      relative optimality gap at which the solver stops (default 0.5%)
     time_limit_s wall-clock cutoff in seconds (default 600 s)
+    c_deg        wear cost per kWh of charge and discharge throughput
+    boundary     annual schedule to preserve at month boundaries during refinement
 
     Returns a HardResult with all decision variable arrays and cost components.
     """
     if df is None:
         df = build_dataset()
 
-    obj, constraint, bounds, integrality, idx = _build_milp(df)
+    if not np.isfinite(c_deg) or c_deg < 0:
+        raise ValueError("Wear cost must be finite and non-negative")
+    obj, constraint, bounds, integrality, idx = _build_milp(df, c_deg, boundary)
 
     options = {
         "mip_rel_gap": mip_gap,
@@ -310,12 +332,23 @@ def solve(df: pd.DataFrame | None = None,
         options     = options,
     )
 
-    if result.status not in (0, 3):
-        # 0 = optimal, 3 = time limit hit but a feasible solution exists
-        raise RuntimeError(f"MILP did not find a feasible solution — status {result.status}: {result.message}")
+    # A time or iteration limit (1) may leave a feasible schedule. An
+    # infeasible (2) or unbounded (3) model cannot be used for dispatch.
+    if result.status not in (0, 1) or result.x is None or result.fun is None:
+        raise RuntimeError(f"No usable MILP solution - status {result.status}: {result.message}")
 
     T  = idx["T"]
     x  = result.x
+    if not np.isfinite(x).all() or not np.isfinite(result.fun):
+        raise RuntimeError("MILP returned non-finite decision variables or cost")
+    if result.status == 1:
+        tol = 1e-5
+        binary = x[integrality == 1]
+        if (any(np.min(r) < -tol for r in bounds.residual(x) + constraint.residual(x))
+                or np.any(np.abs(binary - np.rint(binary)) > tol)):
+            raise RuntimeError("MILP reached its limit without a feasible integer solution")
+        warnings.warn("MILP limit reached. Returning a feasible schedule without proof "
+                      "of optimality.", RuntimeWarning, stacklevel=2)
 
     g      = x[idx["i_g"]    : idx["i_g"]    + T]
     s      = x[idx["i_s"]    : idx["i_s"]    + T]
@@ -329,14 +362,16 @@ def solve(df: pd.DataFrame | None = None,
 
     energy_bill = float(df["c"].values @ g * DT)
     demand_bill = float(D_OFF * pk_off.sum() + D_ON * pk_on.sum())
-    wear_bill   = float(C_DEG * (pc + pd_).sum() * DT)
+    wear_bill   = float(c_deg * (pc + pd_).sum() * DT)
 
-    # HiGHS reports the MIP gap in the fun field's companion; fall back to nan if absent
-    gap = getattr(result, "mip_gap", float("nan"))
+    # A limit can leave the relative gap unavailable.
+    gap = getattr(result, "mip_gap", None)
 
     return HardResult(
         status      = result.message,
-        mip_gap     = gap,
+        status_code = result.status,
+        c_deg       = c_deg,
+        mip_gap     = float(gap) if gap is not None else float("nan"),
         cost        = float(result.fun),
         energy_bill = energy_bill,
         demand_bill = demand_bill,

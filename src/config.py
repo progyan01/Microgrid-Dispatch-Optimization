@@ -64,6 +64,9 @@ C_B      = 310.0                 # battery capital cost ($/kWh); NREL ATB 2024 M
 N_CYCLES = 4000                  # cycle life at 80–90 % DoD; NREL ATB 2024 LFP mid-point
 C_DEG    = C_B / (2 * N_CYCLES)  # throughput wear cost ($/kWh); = C_B / (2 × N_CYCLES) ≈ 0.03875
 
+# Wear rates for the full-year MILP sensitivity experiment ($/kWh throughput)
+C_DEG_VALUES = (0.005, 0.020, C_DEG, 0.050, 0.070)
+
 # 10 % of P_BAR matches the 5–10 % minimum-load efficiency cutoff on commercial 3-phase inverters
 P_MIN = 0.10 * P_BAR   # minimum active charge or discharge power (kW); = 10 kW
 
@@ -86,6 +89,8 @@ SUMMER_MONTHS = frozenset({4, 5, 6, 7, 8, 9, 10})   # months using the summer on
 
 
 # Solver
-SOLVER       = "HIGHS"   # CVXPY solver used for both the LP and MILP
+SOLVER       = "HIGHS"   # SciPy solver backend for the LP and MILP
 MIP_GAP      = 0.005     # relative optimality gap at which the MILP is accepted (0.5 %)
 TIME_LIMIT_S = 600       # wall-clock cutoff for the MILP solver (seconds)
+MONTH_LIMITS_S = (12, 45)  # per-month time limits if the annual gap remains above target
+BOUND_LIMIT_S  = 25        # per month for the optional lower-bound check

@@ -4,9 +4,10 @@ Verification checks for solved easy and hard model results (§7 of the project s
 Functions
     summarise_easy(res)   — LP sanity checks
     summarise_hard(res)   — MILP sanity checks (superset of easy checks)
+    check_hard(res)       — reject invalid annual schedules before comparing wear rates
     verify_both(easy, hard) — side-by-side comparison and price-of-realism header
 
-All checks print to stdout; nothing is returned.
+The summaries print to stdout. check_hard raises on failed checks.
 """
 
 import sys
@@ -17,7 +18,7 @@ sys.path.insert(0, str(Path(__file__).parent))
 from config import (
     DT, E_CAP, P_BAR, P_MIN, ETA_C, ETA_D,
     E_MIN, E_MAX, E_INIT, LAMBDA,
-    D_OFF, D_ON, C_DEG, R_BAT, R_GRID,
+    D_OFF, D_ON, R_BAT, R_GRID,
 )
 from easy_model import EasyResult, load as load_easy
 from hard_model import HardResult, load as load_hard
@@ -122,6 +123,41 @@ def summarise_easy(res: EasyResult) -> None:
 
 # hard model
 
+def check_hard(res: HardResult) -> None:
+    """Validate each annual schedule and rebuild the bill using its own wear rate."""
+    def check(ok, name):
+        if not ok:
+            raise ValueError(f"MILP at ${res.c_deg:.5f}/kWh failed the {name} check")
+
+    check(res.status_code in (0, 1), "solver status")
+    check(np.all(res.g >= -TOL), "grid import")
+    check(np.all((res.s >= -TOL) & (res.s <= res.df["S"].values + TOL)), "PV bounds")
+    residual = res.g + res.s + res.pd - res.pc - res.df["L"].values
+    check(np.max(np.abs(residual)) <= TOL, "power balance")
+    check(res.E.min() >= E_MIN - TOL and res.E.max() <= E_MAX + TOL, "energy bounds")
+    check(abs(res.E[0] - E_INIT) <= TOL and abs(res.E[-1] - E_INIT) <= TOL, "cyclic boundary")
+    check(_battery_dynamics_error(res) <= TOL, "battery dynamics")
+
+    for power, mode in [(res.pc, res.uc), (res.pd, res.ud)]:
+        check(np.all((abs(mode) <= TOL) | (abs(mode - 1) <= TOL)), "binary mode")
+        check(np.all((power >= P_MIN * mode - TOL) & (power <= P_BAR * mode + TOL)), "power limits")
+    check(np.all(res.uc + res.ud <= 1 + TOL), "exclusive modes")
+    check(np.max(abs(np.diff(res.pd - res.pc))) <= R_BAT + TOL, "battery ramp")
+    if R_GRID is not None:
+        check(np.max(abs(np.diff(res.g))) <= R_GRID + TOL, "grid ramp")
+
+    off, on = _demand_recompute(res)
+    energy  = res.df["c"].values @ res.g * DT
+    demand  = D_OFF * off.sum() + D_ON * on.sum()
+    wear    = res.c_deg * _throughput(res)
+    check(np.allclose(off, res.pk_off, atol=TOL, rtol=0), "off-peak demand")
+    check(np.allclose(on, res.pk_on, atol=TOL, rtol=0), "on-peak demand")
+    check(abs(res.energy_bill - energy) <= TOL, "energy bill")
+    check(abs(res.demand_bill - demand) <= TOL, "demand bill")
+    check(abs(res.wear_bill - wear) <= TOL, "wear bill")
+    check(abs(res.cost - energy - demand - wear) <= TOL, "total cost")
+
+
 def summarise_hard(res: HardResult) -> None:
     """Print MILP solution summary and all §7 checks for the hard model."""
     df    = res.df
@@ -134,7 +170,8 @@ def summarise_hard(res: HardResult) -> None:
     print("=" * 55)
     print(f"  Solver status   : {res.status}")
     if not np.isnan(res.mip_gap):
-        print(f"  MIP gap         : {res.mip_gap:.4f}")
+        print(f"  MIP gap         : {res.mip_gap:.4%}")
+    print(f"  Wear rate       : ${res.c_deg:.5f}/kWh")
     print(f"  Total cost      : ${res.cost:,.2f}")
     print(f"    Energy bill   : ${res.energy_bill:,.2f}")
     print(f"    Demand charge : ${res.demand_bill:,.2f}")
@@ -192,7 +229,7 @@ def summarise_hard(res: HardResult) -> None:
           f" vs recomputed ${demand_chk:,.2f}")
 
     # Cost recomputation
-    wear_chk = C_DEG * (res.pc + res.pd).sum() * DT
+    wear_chk = res.c_deg * (res.pc + res.pd).sum() * DT
     cost_chk = float(df["c"].values @ res.g * DT) + demand_chk + wear_chk
     print(f"  Cost recheck                        : solver ${res.cost:,.2f}"
           f" vs recomputed ${cost_chk:,.2f}")

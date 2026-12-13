@@ -22,7 +22,8 @@ import pickle
 import numpy as np
 import pandas as pd
 from pathlib import Path
-from scipy.optimize import linprog, LinearConstraint, Bounds
+from scipy.optimize import linprog, Bounds
+from scipy.sparse import lil_matrix
 from dataclasses import dataclass, field
 
 sys.path.insert(0, str(Path(__file__).parent))
@@ -107,7 +108,7 @@ def _build_lp(df: pd.DataFrame):
     # 2. Battery dynamics: E[t+1] - (1-lam)*E[t] - eta_c*pc[t] + pd[t]/eta_d = 0  (T equations)
     # 3. Cyclic boundary: E[0] = E_INIT, E[T] = E_INIT  (2 equations)
     n_eq = T + T + 2
-    A_eq = np.zeros((n_eq, N))
+    A_eq = lil_matrix((n_eq, N))
     b_eq = np.zeros(n_eq)
 
     rows = np.arange(T)
@@ -138,7 +139,7 @@ def _build_lp(df: pd.DataFrame):
     # Written as:  g[t] - pk_off[m(t)] <= 0  (off-peak hours)
     #              g[t] - pk_on[m(t)]  <= 0  (on-peak hours)
     n_ineq = T
-    A_ub = np.zeros((n_ineq, N))
+    A_ub = lil_matrix((n_ineq, N))
     b_ub = np.zeros(n_ineq)
 
     for t in range(T):
@@ -151,7 +152,8 @@ def _build_lp(df: pd.DataFrame):
 
     bounds = Bounds(lb=lb, ub=ub)
 
-    return obj, A_eq, b_eq, A_ub, b_ub, bounds, {
+    # Each row has at most four non-zero entries. Keep both matrices sparse.
+    return obj, A_eq.tocsr(), b_eq, A_ub.tocsr(), b_ub, bounds, {
         "T": T, "i_g": i_g, "i_s": i_s, "i_pc": i_pc,
         "i_pd": i_pd, "i_E": i_E, "i_pkoff": i_pkoff, "i_pkon": i_pkon,
     }
